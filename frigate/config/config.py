@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Self
 
 import numpy as np
@@ -24,6 +25,7 @@ from frigate.detectors.detector_config import DEFAULT_SCENE
 from frigate.detectors.device import DeviceParseError, DeviceSpec, parse_device
 from frigate.plus import PlusApi
 from frigate.util.builtin import (
+    clean_camera_user_pass,
     deep_merge,
     get_ffmpeg_arg_list,
 )
@@ -1136,6 +1138,10 @@ class FrigateConfig(FrigateBaseModel):
 
         self._camera_models = {}
 
+        # Merge every camera first so the missing dimensions can be probed together
+        camera_configs: dict[str, CameraConfig] = {}
+        detect_probe_paths: dict[str, str] = {}
+
         for name, camera in self.cameras.items():
             modified_global_config = global_config.copy()
 
@@ -1182,42 +1188,66 @@ class FrigateConfig(FrigateBaseModel):
                 )
 
             for input in camera_config.ffmpeg.inputs:
-                need_detect_dimensions = "detect" in input.roles and (
+                if "detect" in input.roles and (
                     camera_config.detect.height is None
                     or camera_config.detect.width is None
-                )
-
-                if need_detect_dimensions:
+                ):
                     logger.info(
                         f"detect.width and detect.height not set for {camera_config.name}, probing detect stream to determine resolution."
                     )
-                    stream_info = {"width": 0, "height": 0, "fourcc": None}
-                    try:
-                        stream_info = stream_info_retriever.get_stream_info(
-                            self.ffmpeg, input.path
-                        )
-                    except Exception:
-                        logger.warning(
-                            f"Error detecting stream parameters automatically for {input.path} Applying default values."
-                        )
-                        stream_info = {"width": 0, "height": 0, "fourcc": None}
+                    detect_probe_paths[name] = input.path
 
-                if need_detect_dimensions:
-                    camera_config.detect.width = (
-                        stream_info["width"]
-                        if stream_info.get("width")
-                        else DEFAULT_DETECT_DIMENSIONS["width"]
+            camera_configs[name] = camera_config
+
+        # Cap the pool so a large install doesn't run dozens of probes at once
+        probe_results: dict[str, dict[str, Any] | Exception] = {}
+        if detect_probe_paths:
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                future_to_path = {
+                    executor.submit(
+                        stream_info_retriever.get_stream_info, self.ffmpeg, path
+                    ): path
+                    for path in set(detect_probe_paths.values())
+                }
+                try:
+                    for future in as_completed(future_to_path):
+                        path = future_to_path[future]
+                        try:
+                            probe_results[path] = future.result()
+                        except Exception as err:
+                            probe_results[path] = err
+                except BaseException:
+                    # Drop queued probes so a SIGTERM only waits for running ones
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+
+        for name, camera_config in camera_configs.items():
+            probe_path = detect_probe_paths.get(name)
+            if probe_path is not None:
+                result = probe_results[probe_path]
+                if isinstance(result, Exception):
+                    logger.warning(
+                        f"Error detecting stream parameters automatically for {clean_camera_user_pass(probe_path)} Applying default values."
                     )
-                    camera_config.detect.height = (
-                        stream_info["height"]
-                        if stream_info.get("height")
-                        else DEFAULT_DETECT_DIMENSIONS["height"]
-                    )
-                    camera_config._detect_resolution_source = (
-                        "probed"
-                        if stream_info.get("width") and stream_info.get("height")
-                        else "default"
-                    )
+                    stream_info = {"width": 0, "height": 0, "fourcc": None}
+                else:
+                    stream_info = result
+
+                camera_config.detect.width = (
+                    stream_info["width"]
+                    if stream_info.get("width")
+                    else DEFAULT_DETECT_DIMENSIONS["width"]
+                )
+                camera_config.detect.height = (
+                    stream_info["height"]
+                    if stream_info.get("height")
+                    else DEFAULT_DETECT_DIMENSIONS["height"]
+                )
+                camera_config._detect_resolution_source = (
+                    "probed"
+                    if stream_info.get("width") and stream_info.get("height")
+                    else "default"
+                )
 
             # Warn if detect fps > 10
             if camera_config.detect.fps > 10 and camera_config.type != "lpr":
@@ -1397,7 +1427,9 @@ class FrigateConfig(FrigateBaseModel):
             verify_profile_overrides_match_base(camera_config)
             verify_autotrack_zones(camera_config)
             verify_motion_and_detect(camera_config)
-            verify_objects_track(camera_config, camera_model.merged_labelmap.values())
+            verify_objects_track(
+                camera_config, self._camera_models[name].merged_labelmap.values()
+            )
             verify_lpr_and_face(self, camera_config)
 
         # Validate camera profiles reference top-level profile definitions

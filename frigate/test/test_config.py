@@ -2,9 +2,10 @@ import json
 import os
 import pickle
 import tempfile
+import threading
 import unittest
 from copy import deepcopy
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import requests
@@ -12,12 +13,13 @@ from pydantic import ValidationError
 from ruamel.yaml.constructor import DuplicateKeyError
 
 from frigate.config import BirdseyeModeEnum, FrigateConfig, RetainModeEnum
+from frigate.config.config import DEFAULT_DETECT_DIMENSIONS
 from frigate.const import MODEL_CACHE_DIR
 from frigate.detectors import DetectorTypeEnum
 from frigate.detectors.device import build_detector_config, runner_names
 from frigate.plus import PlusApi, PlusRateLimitError
 from frigate.util.builtin import deep_merge
-from frigate.util.config import resolve_ffmpeg_path
+from frigate.util.config import StreamInfoRetriever, resolve_ffmpeg_path
 
 
 class TestConfig(unittest.TestCase):
@@ -2521,6 +2523,244 @@ class TestDetectResolutionSource(unittest.TestCase):
         camera = FrigateConfig(**self.config).cameras["back"]
         assert camera.detect_resolution_source == "default"
         assert (camera.detect.width, camera.detect.height) == (1280, 720)
+
+
+class TestConcurrentDetectDimensionProbing(unittest.TestCase):
+    """Verify cameras missing detect.width/detect.height are probed via a
+    bounded thread pool instead of one camera at a time, while preserving the
+    existing per-URL caching/dedup and per-camera failure behavior.
+    """
+
+    def setUp(self):
+        if not os.path.exists(MODEL_CACHE_DIR) and not os.path.islink(MODEL_CACHE_DIR):
+            os.makedirs(MODEL_CACHE_DIR)
+
+        # A fresh retriever so cached results can't leak between tests
+        self.stream_info_retriever_patcher = patch(
+            "frigate.config.config.stream_info_retriever", StreamInfoRetriever()
+        )
+        self.stream_info_retriever_patcher.start()
+        self.addCleanup(self.stream_info_retriever_patcher.stop)
+
+    @staticmethod
+    def _camera_config(path: str) -> dict:
+        """A camera with a detect-role input and no explicit detect dimensions,
+        which is exactly what triggers the probing path under test."""
+        return {
+            "ffmpeg": {"inputs": [{"path": path, "roles": ["detect"]}]},
+        }
+
+    @staticmethod
+    def _mock_get_video_properties(
+        results: dict[str, dict | Exception],
+        barrier: threading.Barrier | None = None,
+    ) -> AsyncMock:
+        """Build an AsyncMock standing in for get_video_properties. `results`
+        maps a stream path to either the dict get_video_properties would
+        normally return, or an Exception instance to raise for that path. With a
+        `barrier`, each probe waits there until all its parties have arrived.
+        """
+
+        def side_effect(ffmpeg, path, get_duration: bool = False):
+            if barrier is not None:
+                barrier.wait()
+            result = results[path]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return AsyncMock(side_effect=side_effect)
+
+    def test_probes_distinct_cameras_concurrently(self):
+        """6 cameras with distinct stream URLs should be probed in parallel,
+        not one after another, and each must end up with the exact dimensions
+        the (mocked) probe reported for its own URL.
+        """
+        paths = [f"rtsp://10.0.0.{i}:554/video" for i in range(6)]
+        results = {
+            path: {
+                "has_valid_video": True,
+                "width": 100 * (i + 1),
+                "height": 50 * (i + 1),
+            }
+            for i, path in enumerate(paths)
+        }
+        # Serial probes would never fill the barrier, so it would time out
+        barrier = threading.Barrier(len(paths), timeout=5)
+        mock_gvp = self._mock_get_video_properties(results, barrier=barrier)
+
+        config = {
+            "mqtt": {"host": "mqtt"},
+            "cameras": {
+                f"cam{i}": self._camera_config(path) for i, path in enumerate(paths)
+            },
+        }
+
+        with patch("frigate.util.config.get_video_properties", mock_gvp):
+            frigate_config = FrigateConfig(**config)
+
+        self.assertEqual(mock_gvp.call_count, len(paths))
+
+        for i, path in enumerate(paths):
+            camera_config = frigate_config.cameras[f"cam{i}"]
+            self.assertEqual(camera_config.detect.width, results[path]["width"])
+            self.assertEqual(camera_config.detect.height, results[path]["height"])
+
+    def test_identical_stream_url_is_probed_only_once(self):
+        """Cameras that reference the exact same stream URL must share a
+        single probe (fanned out to both), not be probed independently.
+        """
+        shared_path = "rtsp://10.0.0.50:554/video"
+        other_path = "rtsp://10.0.0.51:554/video"
+        results = {
+            shared_path: {"has_valid_video": True, "width": 640, "height": 480},
+            other_path: {"has_valid_video": True, "width": 800, "height": 600},
+        }
+        mock_gvp = self._mock_get_video_properties(results)
+
+        config = {
+            "mqtt": {"host": "mqtt"},
+            "cameras": {
+                "cam_shared_a": self._camera_config(shared_path),
+                "cam_shared_b": self._camera_config(shared_path),
+                "cam_other": self._camera_config(other_path),
+            },
+        }
+
+        with patch("frigate.util.config.get_video_properties", mock_gvp):
+            frigate_config = FrigateConfig(**config)
+
+        self.assertEqual(mock_gvp.call_count, 2)
+        called_paths = [call.args[1] for call in mock_gvp.call_args_list]
+        self.assertEqual(called_paths.count(shared_path), 1)
+
+        self.assertEqual(frigate_config.cameras["cam_shared_a"].detect.width, 640)
+        self.assertEqual(frigate_config.cameras["cam_shared_a"].detect.height, 480)
+        self.assertEqual(frigate_config.cameras["cam_shared_b"].detect.width, 640)
+        self.assertEqual(frigate_config.cameras["cam_shared_b"].detect.height, 480)
+        self.assertEqual(frigate_config.cameras["cam_other"].detect.width, 800)
+        self.assertEqual(frigate_config.cameras["cam_other"].detect.height, 600)
+
+    def test_shared_url_probe_leaves_explicit_dimensions_alone(self):
+        """A camera with explicit detect dimensions keeps them even when another
+        camera without them is probed on the same stream URL.
+        """
+        shared_path = "rtsp://10.0.0.70:554/video"
+        mock_gvp = self._mock_get_video_properties(
+            {shared_path: {"has_valid_video": True, "width": 640, "height": 480}}
+        )
+        explicit = self._camera_config(shared_path)
+        explicit["detect"] = {"width": 1920, "height": 1080}
+
+        config = {
+            "mqtt": {"host": "mqtt"},
+            "cameras": {
+                "cam_probed": self._camera_config(shared_path),
+                "cam_explicit": explicit,
+            },
+        }
+
+        with patch("frigate.util.config.get_video_properties", mock_gvp):
+            frigate_config = FrigateConfig(**config)
+
+        self.assertEqual(mock_gvp.call_count, 1)
+        self.assertEqual(frigate_config.cameras["cam_probed"].detect.width, 640)
+        self.assertEqual(frigate_config.cameras["cam_probed"].detect.height, 480)
+        self.assertEqual(frigate_config.cameras["cam_explicit"].detect.width, 1920)
+        self.assertEqual(frigate_config.cameras["cam_explicit"].detect.height, 1080)
+
+    def test_one_camera_probe_failure_does_not_affect_others(self):
+        """A failing probe for one camera must fall back to the documented
+        default dimensions for that camera only, without corrupting or
+        blocking the results for cameras whose probes succeed.
+        """
+        fail_path = "rtsp://user:secret@10.0.0.60:554/video"
+        ok_path_1 = "rtsp://10.0.0.61:554/video"
+        ok_path_2 = "rtsp://10.0.0.62:554/video"
+        results = {
+            fail_path: RuntimeError("simulated probe failure"),
+            ok_path_1: {"has_valid_video": True, "width": 1024, "height": 576},
+            ok_path_2: {"has_valid_video": True, "width": 640, "height": 360},
+        }
+        mock_gvp = self._mock_get_video_properties(results)
+
+        config = {
+            "mqtt": {"host": "mqtt"},
+            "cameras": {
+                "cam_fail": self._camera_config(fail_path),
+                "cam_ok1": self._camera_config(ok_path_1),
+                "cam_ok2": self._camera_config(ok_path_2),
+            },
+        }
+
+        with patch("frigate.util.config.get_video_properties", mock_gvp):
+            with self.assertLogs("frigate.config.config", level="WARNING") as logs:
+                frigate_config = FrigateConfig(**config)
+
+        output = "\n".join(logs.output)
+        self.assertIn("Error detecting stream parameters automatically for", output)
+        self.assertIn("10.0.0.60:554/video", output)
+        self.assertNotIn("secret", output)
+
+        self.assertEqual(
+            frigate_config.cameras["cam_fail"].detect.width,
+            DEFAULT_DETECT_DIMENSIONS["width"],
+        )
+        self.assertEqual(
+            frigate_config.cameras["cam_fail"].detect.height,
+            DEFAULT_DETECT_DIMENSIONS["height"],
+        )
+
+        self.assertEqual(frigate_config.cameras["cam_ok1"].detect.width, 1024)
+        self.assertEqual(frigate_config.cameras["cam_ok1"].detect.height, 576)
+        self.assertEqual(frigate_config.cameras["cam_ok2"].detect.width, 640)
+        self.assertEqual(frigate_config.cameras["cam_ok2"].detect.height, 360)
+
+    def test_sigterm_during_probing_drops_queued_probes(self):
+        """A SystemExit raised while waiting for probes, as the SIGTERM handler
+        does, must not run the probes that are still queued.
+        """
+        pool_size = 8
+        paths = [f"rtsp://10.0.0.{i}:554/video" for i in range(pool_size * 2)]
+        results = {
+            path: {"has_valid_video": True, "width": 640, "height": 480}
+            for path in paths
+        }
+        # The exit is raised while every worker is busy
+        all_workers_busy = threading.Barrier(pool_size + 1, timeout=5)
+        release = threading.Event()
+        probed = []
+
+        def get_stream_info(ffmpeg, path):
+            probed.append(path)
+            if len(probed) <= pool_size:
+                all_workers_busy.wait()
+                release.wait(timeout=5)
+            return results[path]
+
+        def interrupted_as_completed(futures):
+            all_workers_busy.wait()
+            threading.Timer(0.2, release.set).start()
+            raise SystemExit
+
+        config = {
+            "mqtt": {"host": "mqtt"},
+            "cameras": {
+                f"cam{i}": self._camera_config(path) for i, path in enumerate(paths)
+            },
+        }
+
+        with (
+            patch(
+                "frigate.config.config.stream_info_retriever.get_stream_info",
+                get_stream_info,
+            ),
+            patch("frigate.config.config.as_completed", interrupted_as_completed),
+            self.assertRaises(SystemExit),
+        ):
+            FrigateConfig(**config)
+
+        self.assertEqual(len(probed), pool_size)
 
 
 if __name__ == "__main__":
