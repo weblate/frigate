@@ -1,11 +1,14 @@
+import inspect
 import os
 import shutil
 import tempfile
+import threading
 from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
 
+from frigate.api.media import _resize_and_encode, latest_frame
 from frigate.output.preview import PREVIEW_FRAME_TYPE
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
 
@@ -107,3 +110,54 @@ class TestHttpLatestFrame(BaseTestHttp):
             # Since we didn't provide camera-error.jpg, it might 500 if glob fails or return 500 if frame is None.
             assert response.status_code in [200, 500]
             assert "X-Frigate-Offline" not in response.headers
+
+    def test_latest_frame_runs_frame_work_in_asyncio_executor(self):
+        """The frame work runs in asyncio's default executor, so it neither
+        blocks the event loop nor holds tokens in the threadpool that
+        FastAPI's sync handlers share."""
+        self.assertTrue(inspect.iscoroutinefunction(latest_frame))
+
+        camera = "front_door"
+        self.app.detected_frames_processor.get_current_frame.return_value = np.zeros(
+            (180, 320, 3), np.uint8
+        )
+        self.app.detected_frames_processor.get_current_frame_time.return_value = (
+            2000000000.0
+        )
+
+        thread_names: list[str] = []
+
+        def record_thread(*args, **kwargs):
+            thread_names.append(threading.current_thread().name)
+            return _resize_and_encode(*args, **kwargs)
+
+        with patch("frigate.api.media._resize_and_encode", side_effect=record_thread):
+            with AuthTestClient(self.app) as client:
+                response = client.get(f"/{camera}/latest.webp?height=90")
+
+        assert response.status_code == 200
+        assert len(thread_names) == 1
+        # anyio's threadpool workers are named "AnyIO worker thread"
+        assert thread_names[0].startswith("asyncio_"), thread_names[0]
+
+    def test_birdseye_frame_is_looked_up_on_the_event_loop(self):
+        """Concurrent lookups of the birdseye shared memory can unmap a frame that
+        another thread is still reading, so they must not run in a thread pool."""
+        birdseye = self.app.frigate_config.birdseye
+        birdseye.enabled = True
+        birdseye.restream = True
+
+        thread_names: list[str] = []
+
+        def get_frame(*args, **kwargs):
+            thread_names.append(threading.current_thread().name)
+            return np.zeros((270, 320), np.uint8)
+
+        self.app.detected_frames_processor.get_current_frame.side_effect = get_frame
+
+        with AuthTestClient(self.app) as client:
+            response = client.get("/birdseye/latest.webp?height=90")
+
+        assert response.status_code == 200
+        assert len(thread_names) == 1
+        assert not thread_names[0].startswith("asyncio_"), thread_names[0]

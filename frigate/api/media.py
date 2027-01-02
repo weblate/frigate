@@ -224,6 +224,68 @@ async def camera_ptz_info(request: Request, camera_name: str):
         )
 
 
+def _get_latest_camera_frame(
+    request: Request,
+    camera_name: str,
+    draw_options: dict[str, Any],
+    retry_interval: float,
+) -> tuple[np.ndarray | None, bool]:
+    """Return the camera's current frame and whether it is an offline fallback.
+
+    A camera without a recent frame gets its most recent preview frame, or the
+    camera error image when there is no preview either.
+    """
+    frame_processor: TrackedObjectProcessor = request.app.detected_frames_processor
+    frame = frame_processor.get_current_frame(camera_name, draw_options)
+
+    is_offline = False
+    if frame is None or datetime.now().timestamp() > (
+        frame_processor.get_current_frame_time(camera_name) + retry_interval
+    ):
+        last_frame_time = frame_processor.get_current_frame_time(camera_name)
+        preview_path = get_most_recent_preview_frame(
+            camera_name, before=last_frame_time
+        )
+
+        if preview_path:
+            logger.debug(f"Using most recent preview frame for {camera_name}")
+            frame = read_image(preview_path, cv2.IMREAD_UNCHANGED)
+
+            if frame is not None:
+                is_offline = True
+
+        if frame is None or not is_offline:
+            logger.debug(
+                f"No live or preview frame available for {camera_name}. Using error image."
+            )
+            if request.app.camera_error_image is None:
+                error_image = glob.glob(
+                    os.path.join(INSTALL_DIR, "frigate/images/camera-error.jpg")
+                )
+
+                if len(error_image) > 0:
+                    request.app.camera_error_image = cv2.imread(
+                        error_image[0], cv2.IMREAD_UNCHANGED
+                    )
+
+            frame = request.app.camera_error_image
+
+    return frame, is_offline
+
+
+def _resize_and_encode(
+    frame: np.ndarray,
+    width: int,
+    height: int,
+    extension: Extension,
+    quality_params: list[int],
+) -> bytes:
+    """Resize a frame and encode it in the requested image format."""
+    frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
+    _, img = cv2.imencode(f".{extension.value}", frame, quality_params)
+    return img.tobytes()
+
+
 @router.get(
     "/{camera_name}/latest.{extension}",
     dependencies=[Depends(require_camera_access)],
@@ -249,40 +311,14 @@ async def latest_frame(
 
     camera_config = request.app.frigate_config.cameras.get(camera_name)
     if camera_config is not None:
-        frame = frame_processor.get_current_frame(camera_name, draw_options)
         retry_interval = float(camera_config.ffmpeg.retry_interval or 10)
-
-        is_offline = False
-        if frame is None or datetime.now().timestamp() > (
-            frame_processor.get_current_frame_time(camera_name) + retry_interval
-        ):
-            last_frame_time = frame_processor.get_current_frame_time(camera_name)
-            preview_path = get_most_recent_preview_frame(
-                camera_name, before=last_frame_time
-            )
-
-            if preview_path:
-                logger.debug(f"Using most recent preview frame for {camera_name}")
-                frame = read_image(preview_path, cv2.IMREAD_UNCHANGED)
-
-                if frame is not None:
-                    is_offline = True
-
-            if frame is None or not is_offline:
-                logger.debug(
-                    f"No live or preview frame available for {camera_name}. Using error image."
-                )
-                if request.app.camera_error_image is None:
-                    error_image = glob.glob(
-                        os.path.join(INSTALL_DIR, "frigate/images/camera-error.jpg")
-                    )
-
-                    if len(error_image) > 0:
-                        request.app.camera_error_image = cv2.imread(
-                            error_image[0], cv2.IMREAD_UNCHANGED
-                        )
-
-                frame = request.app.camera_error_image
+        frame, is_offline = await asyncio.to_thread(
+            _get_latest_camera_frame,
+            request,
+            camera_name,
+            draw_options,
+            retry_interval,
+        )
 
         if frame is None:
             return JSONResponse(
@@ -301,9 +337,9 @@ async def latest_frame(
                 status_code=400,
             )
 
-        frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
-
-        _, img = cv2.imencode(f".{extension.value}", frame, quality_params)
+        img = await asyncio.to_thread(
+            _resize_and_encode, frame, width, height, extension, quality_params
+        )
 
         headers = {
             "Cache-Control": "no-store" if not params.store else "private, max-age=60",
@@ -313,7 +349,7 @@ async def latest_frame(
             headers["X-Frigate-Offline"] = "true"
 
         return Response(
-            content=img.tobytes(),
+            content=img,
             media_type=extension.get_mime_type(),
             headers=headers,
         )
@@ -322,6 +358,7 @@ async def latest_frame(
         and request.app.frigate_config.birdseye.enabled
         and request.app.frigate_config.birdseye.restream
     ):
+        # Concurrent lookups can close the shared memory while another reads it
         frame = frame_processor.get_current_frame(camera_name)
 
         if frame is None:
@@ -330,16 +367,16 @@ async def latest_frame(
                 status_code=500,
             )
 
-        frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_I420)
+        frame = await asyncio.to_thread(cv2.cvtColor, frame, cv2.COLOR_YUV2BGR_I420)
 
         height = min(params.height or frame.shape[0], frame.shape[0])
         width = int(height * frame.shape[1] / frame.shape[0])
 
-        frame = cv2.resize(frame, dsize=(width, height), interpolation=cv2.INTER_AREA)
-
-        _, img = cv2.imencode(f".{extension.value}", frame, quality_params)
+        img = await asyncio.to_thread(
+            _resize_and_encode, frame, width, height, extension, quality_params
+        )
         return Response(
-            content=img.tobytes(),
+            content=img,
             media_type=extension.get_mime_type(),
             headers={
                 "Cache-Control": "no-store"
