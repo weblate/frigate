@@ -575,6 +575,11 @@
                 "mode": {
                     "label": "Mode de rétention"
                 }
+            },
+            "detections": {
+                "days": {
+                    "label": "Durée de conservation (en jours)"
+                }
             }
         }
     },
@@ -651,6 +656,30 @@
             "additional_concerns": {
                 "label": "Autres préoccupations",
                 "description": "Une liste de préoccupations ou de notes supplémentaires que la GenAI devrait prendre en compte lors de l'évaluation de l'activité sur cette caméra."
+            },
+            "debug_save_thumbnails": {
+                "label": "Sauvegarder les miniatures"
+            },
+            "preferred_language": {
+                "label": "Langue par défaut"
+            }
+        }
+    },
+    "semantic_search": {
+        "label": "Recherche sémantique",
+        "triggers": {
+            "label": "Déclencheurs",
+            "friendly_name": {
+                "label": "Nom affiché"
+            },
+            "enabled": {
+                "label": "Activer ce déclencheur"
+            },
+            "type": {
+                "label": "Type de déclencheur"
+            },
+            "data": {
+                "label": "Contenu du déclencheur"
             }
         }
     }
