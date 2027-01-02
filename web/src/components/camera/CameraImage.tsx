@@ -7,12 +7,21 @@ import { isDesktop } from "react-device-detect";
 import { cn } from "@/lib/utils";
 import { useEnabledState } from "@/api/ws";
 
+// If the container never reports a real height (e.g. it's rendered with
+// zero size for a legitimate reason), fall back to the default height after
+// this delay instead of waiting forever for a request to fire.
+const RESOLVE_HEIGHT_FALLBACK_MS = 1000;
+
 type CameraImageProps = {
   className?: string;
   camera: string;
   onload?: () => void;
   onerror?: () => void;
   searchParams?: string;
+  // Whether the camera tile is currently visible to the user (on-screen and
+  // the window/tab is focused). Defaults to true for callers that don't
+  // track visibility (e.g. settings pages).
+  visible?: boolean;
 };
 
 export default function CameraImage({
@@ -21,6 +30,7 @@ export default function CameraImage({
   onload,
   onerror,
   searchParams = "",
+  visible = true,
 }: CameraImageProps) {
   const { data: config } = useSWR("config");
   const apiHost = useApiHost();
@@ -36,8 +46,34 @@ export default function CameraImage({
   const [{ width: containerWidth, height: containerHeight }] =
     useResizeObserver(containerRef);
 
+  // Track whether the resize observer has reported a real, nonzero height
+  // yet. Setting the image src before that happens would use the 360
+  // fallback height, and then re-fire a second request once the real height
+  // resolves a frame later, doubling every camera's initial image load.
+  const [hasResolvedHeight, setHasResolvedHeight] = useState(false);
+  const hasResolvedHeightRef = useRef(false);
+
+  useEffect(() => {
+    if (hasResolvedHeightRef.current) {
+      return;
+    }
+
+    if (containerHeight > 0) {
+      hasResolvedHeightRef.current = true;
+      setHasResolvedHeight(true);
+      return;
+    }
+
+    const timeout = setTimeout(() => {
+      hasResolvedHeightRef.current = true;
+      setHasResolvedHeight(true);
+    }, RESOLVE_HEIGHT_FALLBACK_MS);
+
+    return () => clearTimeout(timeout);
+  }, [containerHeight]);
+
   const requestHeight = useMemo(() => {
-    if (!cameraConfig || containerHeight == 0) {
+    if (!cameraConfig || !hasResolvedHeight || containerHeight == 0) {
       return 360;
     }
 
@@ -45,7 +81,7 @@ export default function CameraImage({
       cameraConfig.detect.height,
       Math.round(containerHeight * (isDesktop ? 1.1 : 1.25)),
     );
-  }, [cameraConfig, containerHeight]);
+  }, [cameraConfig, containerHeight, hasResolvedHeight]);
 
   const [isPortraitImage, setIsPortraitImage] = useState(false);
 
@@ -55,7 +91,7 @@ export default function CameraImage({
   }, [camera]);
 
   useEffect(() => {
-    if (!config || !imgRef.current) {
+    if (!config || !imgRef.current || !hasResolvedHeight || !visible) {
       return;
     }
 
@@ -66,7 +102,16 @@ export default function CameraImage({
     if (imgRef.current.src !== newSrc) {
       imgRef.current.src = newSrc;
     }
-  }, [apiHost, name, searchParams, requestHeight, config, camera]);
+  }, [
+    apiHost,
+    name,
+    searchParams,
+    requestHeight,
+    config,
+    camera,
+    hasResolvedHeight,
+    visible,
+  ]);
 
   const handleImageLoad = () => {
     if (imgRef.current && containerWidth && containerHeight) {

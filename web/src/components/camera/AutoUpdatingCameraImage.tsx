@@ -9,6 +9,10 @@ type AutoUpdatingCameraImageProps = {
   cameraClasses?: string;
   reloadInterval?: number;
   periodicCache?: boolean;
+  // Whether the camera tile is currently visible to the user. Passed
+  // through to CameraImage, which skips the initial image request while
+  // false. Defaults to true for callers that don't track visibility.
+  visible?: boolean;
 };
 
 const MIN_LOAD_TIMEOUT_MS = 200;
@@ -22,6 +26,7 @@ export default function AutoUpdatingCameraImage({
   cameraClasses,
   reloadInterval = MIN_LOAD_TIMEOUT_MS,
   periodicCache = false,
+  visible = true,
 }: AutoUpdatingCameraImageProps) {
   const [key, setKey] = useState(Date.now());
   const [fps, setFps] = useState<string>("0");
@@ -114,6 +119,7 @@ export default function AutoUpdatingCameraImage({
         onerror={handleError}
         searchParams={cacheKey}
         className={cameraClasses}
+        visible={visible}
       />
       {showFps ? <span className="text-xs">Displaying at {fps}fps</span> : null}
     </div>

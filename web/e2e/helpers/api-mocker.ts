@@ -315,6 +315,15 @@ export class MediaMocker {
       }),
     );
 
+    // Camera still images (Live dashboard, settings pages). The app
+    // requests webp specifically, distinct from the jpg snapshot above.
+    await this.page.route("**/api/*/latest.webp**", (route) =>
+      route.fulfill({
+        contentType: "image/png",
+        body: PLACEHOLDER_PNG,
+      }),
+    );
+
     // Clips and thumbnails
     await this.page.route("**/clips/**", (route) =>
       route.fulfill({

@@ -513,6 +513,7 @@ export default function LivePlayer({
           showFps={false}
           reloadInterval={stillReloadInterval}
           periodicCache
+          visible={windowVisible}
         />
       </div>
 

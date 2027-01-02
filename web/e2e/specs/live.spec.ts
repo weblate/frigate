@@ -14,9 +14,34 @@ import {
   expectBodyInteractive,
   waitForBodyInteractive,
 } from "../helpers/overlay-interaction";
+import { BASE_CONFIG } from "../fixtures/mock-data/config";
 
 const PTZ_CAMERA = "front_door";
 const PRESET_NAMES = ["home", "driveway", "front_porch"];
+
+// Matches a still-image request for any camera, e.g.
+// /api/front_door/latest.webp?height=360&cache=123.
+const WEBP_REQUEST_PATTERN = /\/api\/[^/]+\/latest\.webp(\?|$)/;
+
+/** Clone the front_door fixture camera `count` times under new names, so a
+ * dashboard test can force more camera cards than fit in a small viewport. */
+function extraCameraOverrides(count: number): Record<string, unknown> {
+  const template = BASE_CONFIG.cameras.front_door;
+  const cameras: Record<string, unknown> = {};
+
+  for (let i = 0; i < count; i++) {
+    const name = `extra_cam_${i}`;
+    cameras[name] = {
+      ...template,
+      name,
+      friendly_name: null,
+      ui: { ...template.ui, order: template.ui.order + i + 1 },
+      live: { ...template.live, streams: { [name]: name } },
+    };
+  }
+
+  return cameras;
+}
 
 test.describe("Live Dashboard @critical", () => {
   test("every configured camera renders on the dashboard", async ({
@@ -48,6 +73,115 @@ test.describe("Live Dashboard @critical", () => {
     await frigateApp.page.goto("/?group=nonexistent");
     await frigateApp.page.waitForSelector("#pageRoot", { timeout: 10_000 });
     await expect(frigateApp.page.locator("#pageRoot")).toBeVisible();
+  });
+});
+
+/** Parsed `<camera>/latest.webp?height=N` request, or null if the URL
+ * doesn't match that shape. */
+function parseWebpRequest(
+  url: string,
+): { camera: string; height: string | null } | null {
+  const match = new URL(url).pathname.match(/\/api\/([^/]+)\/latest\.webp$/);
+  if (!match) {
+    return null;
+  }
+  return {
+    camera: match[1],
+    height: new URL(url).searchParams.get("height"),
+  };
+}
+
+test.describe("Live Dashboard still-image requests @critical", () => {
+  test("requests each visible camera's still image at one stable height and skips off-screen cameras", async ({
+    frigateApp,
+  }) => {
+    // Force a viewport short enough that only some of the camera grid is
+    // on-screen at first render, exercising both the resolved-height gate (no
+    // camera should ever fire two DIFFERENT-height latest.webp requests) and
+    // the off-screen skip (a camera below the fold should fire zero requests).
+    await frigateApp.page.setViewportSize({ width: 800, height: 400 });
+
+    await frigateApp.api.install({
+      config: { cameras: extraCameraOverrides(6) },
+    });
+
+    const webpRequests: string[] = [];
+    frigateApp.page.on("request", (request) => {
+      if (WEBP_REQUEST_PATTERN.test(request.url())) {
+        webpRequests.push(request.url());
+      }
+    });
+
+    await frigateApp.goto("/");
+
+    // This test asserts an UPPER bound on request count per camera (no
+    // duplicate fetch at a different height), which a condition-based wait
+    // can't express -- polling for "no more requests ever arrive" has no
+    // stopping condition. Wait a bounded window long enough for the
+    // resize/intersection observers and the resolved-height fallback timer
+    // to settle, but well under the 30s still-reload interval so this only
+    // captures the INITIAL load, not a periodic reload.
+    await frigateApp.page.waitForTimeout(1_500); // e2e-lint-allow
+
+    // Determine which camera cards are actually on-screen using the same
+    // 50% intersection threshold the app itself uses to compute
+    // `visibleCameras`, rather than hardcoding the grid's layout.
+    const cameraVisibility = await frigateApp.page.$$eval(
+      "[data-camera]",
+      (elements) => {
+        const viewportHeight = window.innerHeight;
+        const viewportWidth = window.innerWidth;
+        return elements.map((el) => {
+          const rect = el.getBoundingClientRect();
+          const visibleHeight =
+            Math.min(rect.bottom, viewportHeight) - Math.max(rect.top, 0);
+          const visibleWidth =
+            Math.min(rect.right, viewportWidth) - Math.max(rect.left, 0);
+          const totalArea = rect.height * rect.width;
+          const visible =
+            visibleHeight > 0 &&
+            visibleWidth > 0 &&
+            totalArea > 0 &&
+            (visibleHeight * visibleWidth) / totalArea >= 0.5;
+          return { name: el.getAttribute("data-camera"), visible };
+        });
+      },
+    );
+
+    const visibleCameraNames = cameraVisibility
+      .filter((c) => c.visible)
+      .map((c) => c.name);
+    const offScreenCameraNames = cameraVisibility
+      .filter((c) => !c.visible)
+      .map((c) => c.name);
+
+    // Sanity check that the shrunk viewport actually forced some cameras
+    // off-screen -- otherwise this test isn't exercising the skip logic.
+    expect(visibleCameraNames.length).toBeGreaterThanOrEqual(1);
+    expect(offScreenCameraNames.length).toBeGreaterThanOrEqual(1);
+
+    const parsedRequests = webpRequests
+      .map(parseWebpRequest)
+      .filter((r) => r !== null);
+
+    // Off-screen cameras must fire zero still-image requests at initial
+    // load, not merely fewer than the visible ones.
+    for (const camera of offScreenCameraNames) {
+      expect(parsedRequests.filter((r) => r.camera === camera)).toHaveLength(0);
+    }
+
+    // Each visible camera's still image is loaded via a "periodic cache"
+    // pair: an initial bucketed fetch, then an immediate real-time refresh
+    // once that loads. Both must use the same height. A request at the 360px
+    // fallback height followed by one at the measured height would mean the
+    // image was requested before the container's height resolved.
+    for (const camera of visibleCameraNames) {
+      const heights = parsedRequests
+        .filter((r) => r.camera === camera)
+        .map((r) => r.height);
+      expect(heights).toHaveLength(2);
+      expect(new Set(heights).size).toBe(1);
+    }
   });
 });
 
